@@ -1,5 +1,5 @@
-# ForensicScanner 8.8 - Roblox-focused Windows forensic detection pipeline
-# Created by Mito | presentation, Defender-resource, and scan-completeness fixes
+# ForensicScanner 8.9 - Roblox-focused Windows forensic detection pipeline
+# Created by Mito | original staged terminal interface and scan-flow update
 # 8.8: fixes RawEvidence/Evidence sync in correlation and final confidence scoring.
 # Performance: first baseline keeps full SHA256 coverage but defers PE/signature work
 # for ordinary binaries; suspicious binaries and later changed binaries retain deep checks.
@@ -16,26 +16,332 @@ param(
   [int]$MonitorIntervalSeconds = 8
 )
 
-# Startup attribution banner: show the author credit alone for exactly 3 seconds.
-Write-Host ''
-Write-Host '============================================================' -ForegroundColor Cyan
-Write-Host '                       MADE BY MITO' -ForegroundColor Cyan
-Write-Host '============================================================' -ForegroundColor Cyan
-Start-Sleep -Seconds 3
+# ForensicScanner 8.9 - MCD-style console dashboard (presentation layer only)
+# The detection pipeline below this UI layer is intentionally unchanged.
 
-# Clear the attribution screen before showing the scanner title.
-Clear-Host
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+
+$script:BrandName       = 'FORENSIC'
+$script:BrandTagline     = 'verification'
+$script:BrandLink        = ''
+$script:UiWidth          = 72
+$script:McdTier2Version  = '8.9'
+$script:AtLineStart      = $true
+
+function Get-CenterPad {
+  try {
+    $w = [Console]::WindowWidth
+    return ' ' * [Math]::Max(0, [int][Math]::Floor(($w - $script:UiWidth) / 2))
+  } catch { return '' }
+}
+
+function Write-Host {
+  [CmdletBinding()]
+  param(
+    [Parameter(Position=0, ValueFromRemainingArguments=$true)]
+    [object[]]$Object,
+    [switch]$NoNewline,
+    [object]$Separator,
+    [Nullable[ConsoleColor]]$ForegroundColor,
+    [Nullable[ConsoleColor]]$BackgroundColor
+  )
+  $text = if ($null -ne $Object) { ($Object | ForEach-Object { [string]$_ }) -join ' ' } else { '' }
+  if ($text.StartsWith("`r")) {
+    $text = "`r" + (Get-CenterPad) + $text.Substring(1)
+  } elseif ($script:AtLineStart -and $text.Length -gt 0) {
+    $text = (Get-CenterPad) + $text
+  }
+  $params = @{ Object=$text; NoNewline=[bool]$NoNewline }
+  if ($null -ne $ForegroundColor) { $params.ForegroundColor = $ForegroundColor }
+  if ($null -ne $BackgroundColor) { $params.BackgroundColor = $BackgroundColor }
+  Microsoft.PowerShell.Utility\Write-Host @params
+  $script:AtLineStart = -not $NoNewline
+}
+
+$script:G = @{
+  H    = [string][char]0x2500
+  Bar  = [string][char]0x2588
+  Dim  = [string][char]0x2591
+  Ok   = [string][char]0x2713
+  No   = [string][char]0x2717
+  Wn   = [string][char]0x25B2
+  On   = [string][char]0x25CF
+  Off  = [string][char]0x25CB
+  Arr  = [string][char]0x203A
+  Spin = [string][char]0x283F
+}
+
+function New-Seg {
+  param([string]$T='', [string]$C='Gray')
+  return @{ T=$T; C=$C }
+}
+
+function Write-Segments {
+  param($Segments)
+  foreach ($s in $Segments) { Write-Host $s.T -ForegroundColor $s.C -NoNewline }
+}
+
+function Limit-Text {
+  param([string]$T, [int]$Max=54)
+  if ($null -eq $T) { return '' }
+  if ($T.Length -gt $Max) { return $T.Substring(0, $Max - 1) + '~' }
+  return $T
+}
+
+function Get-ForensicLogoRows {
+  $glyph = @{
+    F = @('#####','#....','####.','#....','#....')
+    O = @('.###.','#...#','#...#','#...#','.###.')
+    R = @('####.','#...#','####.','#.#..','#..##')
+    E = @('#####','#....','####.','#....','#####')
+    N = @('#...#','##..#','#.#.#','#..##','#...#')
+    S = @('.####','#....','.###.','....#','####.')
+    I = @('#####','..#..','..#..','..#..','#####')
+    C = @('.####','#....','#....','#....','.####')
+  }
+  $full = [string][char]0x2588
+  $word = 'FORENSIC'
+  $rows = @()
+  for ($r=0; $r -lt 5; $r++) {
+    $line = ''
+    for ($k=0; $k -lt $word.Length; $k++) {
+      $line += $glyph[[string]$word[$k]][$r]
+      if ($k -lt ($word.Length - 1)) { $line += '.' }
+    }
+    $rows += $line.Replace('#',$full).Replace('.',' ')
+  }
+  return $rows
+}
+
+function Test-Admin {
+  try {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p = New-Object Security.Principal.WindowsPrincipal($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)
+  } catch { return $false }
+}
+
+function Get-FetchSystemInfo {
+  $o = @{ Os='unknown'; Cpu='unknown'; Gpu='unknown'; CpuPct=0; MemPct=0; MemText='unknown'; Uptime='unknown' }
+  try {
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+    $o.Os = (($os.Caption -replace 'Microsoft ','') + ' ' + $os.OSArchitecture).Trim()
+    $span = (Get-Date) - $os.LastBootUpTime
+    $o.Uptime = '{0}d {1}h {2}m' -f $span.Days,$span.Hours,$span.Minutes
+    $total = [double]$os.TotalVisibleMemorySize
+    $free  = [double]$os.FreePhysicalMemory
+    if ($total -gt 0) {
+      $o.MemPct = [int][Math]::Round((($total-$free)/$total)*100)
+      $o.MemText = '{0:N1} / {1:N1} gb' -f (($total-$free)/1MB),($total/1MB)
+    }
+  } catch {}
+  try {
+    $cpu = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1
+    $name = ([string]$cpu.Name -replace '\(R\)|\(TM\)|\bCPU\b|\bProcessor\b','' -replace '\s+',' ').Trim()
+    if ($name) { $o.Cpu = $name }
+    if ($null -ne $cpu.LoadPercentage) { $o.CpuPct = [int]$cpu.LoadPercentage }
+  } catch {}
+  try {
+    $gpu = Get-CimInstance Win32_VideoController -ErrorAction Stop | Select-Object -First 1 -ExpandProperty Name
+    if ($gpu) { $o.Gpu = ([string]$gpu -replace '\s+',' ').Trim() }
+  } catch {}
+  return $o
+}
+
+function New-InfoLine {
+  param([string]$Label,[string]$Value,[string]$ValueColor='Gray')
+  return @((New-Seg $Label.PadRight(8) 'DarkMagenta'),(New-Seg (Limit-Text $Value 54) $ValueColor))
+}
+
+function New-MeterLine {
+  param([string]$Label,[int]$Pct,[int]$Width=24)
+  $Pct = [Math]::Max(0,[Math]::Min(100,$Pct))
+  $filled = [int][Math]::Round(($Pct/100)*$Width)
+  $color = 'Magenta'
+  if ($Pct -ge 70) { $color='Yellow' }
+  if ($Pct -ge 90) { $color='Red' }
+  return @(
+    (New-Seg $Label.PadRight(8) 'DarkMagenta'),
+    (New-Seg ($script:G.Bar*$filled) $color),
+    (New-Seg ($script:G.Dim*($Width-$filled)) 'DarkGray'),
+    (New-Seg ("  {0,3}%" -f $Pct) 'Gray')
+  )
+}
+
+function Write-Rule {
+  param([string]$Text='',[ConsoleColor]$Color='DarkGray')
+  $w = $script:UiWidth - 2
+  Write-Host '  ' -NoNewline
+  if ($Text) {
+    $label = $Text.ToLower()
+    Write-Host $label -ForegroundColor DarkCyan -NoNewline
+    Write-Host (' ' + ($script:G.H * [Math]::Max(0,$w-$label.Length-1))) -ForegroundColor $Color
+  } else {
+    Write-Host ($script:G.H*$w) -ForegroundColor $Color
+  }
+}
+
+function Write-FetchHeader {
+  $info = Get-FetchSystemInfo
+  $logo = Get-ForensicLogoRows
+  $logoColors = @('White','Magenta','Magenta','DarkMagenta','DarkMagenta')
+  $user = [string]$env:USERNAME
+  $hostName = [string]$env:COMPUTERNAME
+  $right = New-Object System.Collections.ArrayList
+  for ($i=0; $i -lt $logo.Count; $i++) { [void]$right.Add((New-Seg $logo[$i] $logoColors[$i])) }
+  [void]$right.Add((New-Seg '' 'Gray'))
+  [void]$right.Add(@((New-Seg $user.ToLower() 'Magenta'),(New-Seg '@' 'White'),(New-Seg $hostName.ToLower() 'Magenta')))
+  [void]$right.Add((New-Seg ($script:G.H*40) 'DarkGray'))
+  [void]$right.Add((New-InfoLine 'os' $info.Os))
+  [void]$right.Add((New-InfoLine 'cpu' $info.Cpu))
+  [void]$right.Add((New-InfoLine 'gpu' $info.Gpu))
+  [void]$right.Add((New-InfoLine 'ram' $info.MemText))
+  [void]$right.Add((New-InfoLine 'uptime' $info.Uptime))
+  [void]$right.Add((New-InfoLine 'time' ((Get-Date).ToString('HH:mm:ss  ddd d MMM').ToLower())))
+  if (Test-Admin) { [void]$right.Add((New-InfoLine 'admin' 'yes' 'Green')) }
+  else { [void]$right.Add((New-InfoLine 'admin' 'no - some checks limited' 'Yellow')) }
+  [void]$right.Add((New-Seg '' 'Gray'))
+  [void]$right.Add((New-MeterLine 'cpu' $info.CpuPct))
+  [void]$right.Add((New-MeterLine 'mem' $info.MemPct))
+  [void]$right.Add((New-Seg '' 'Gray'))
+  $palette = @()
+  foreach ($c in @('Red','Green','Yellow','Blue','Magenta','Cyan','Gray')) { $palette += (New-Seg ($script:G.Bar*3) $c) }
+  [void]$right.Add($palette)
+  [void]$right.Add((New-Seg '' 'Gray'))
+  $dot = [string][char]0x00B7
+  [void]$right.Add(@(
+    (New-Seg $script:G.Spin 'Magenta'),
+    (New-Seg (' forensic  ' + $dot + '  ' + $script:BrandTagline + '  ' + $dot + '  v' + $script:McdTier2Version) 'DarkGray')
+  ))
+  Write-Host ''
+  foreach ($entry in $right) {
+    Write-Host '  ' -NoNewline
+    Write-Segments $entry
+    Write-Host ''
+  }
+  Write-Host ''
+}
+
+function Write-StepHeader {
+  param([int]$Step,[int]$Total,[string]$Title)
+  Write-Host ''
+  Write-Host '  ' -NoNewline
+  for ($i=1; $i -le $Total; $i++) {
+    $glyph = if ($i -le $Step) { $script:G.On } else { $script:G.Off }
+    $color = if ($i -le $Step) { 'Magenta' } else { 'DarkGray' }
+    Write-Host $glyph -ForegroundColor $color -NoNewline
+    if ($i -lt $Total) { Write-Host ' ' -NoNewline }
+  }
+  Write-Host ("  step {0}/{1}" -f $Step,$Total) -ForegroundColor DarkCyan -NoNewline
+  Write-Host ("  {0}  " -f $script:G.Arr) -ForegroundColor DarkGray -NoNewline
+  Write-Host (Limit-Text $Title.ToLower() 24) -ForegroundColor White
+  Write-Rule
+  Write-Host ''
+}
+
+function Clear-ForensicScreen {
+  Clear-Host
+  $script:AtLineStart = $true
+}
+
+function Show-ForensicHeader {
+  param([string]$Subtitle='READY')
+  Clear-ForensicScreen
+  Write-FetchHeader
+  Write-Host ("  " + $Subtitle.ToLower()) -ForegroundColor DarkGray
+  Write-Host ''
+}
+
+function Wait-ForUserEnter {
+  param([string]$Prompt = 'press ENTER to continue')
+  Write-Host ("  " + $script:G.Arr + " ") -ForegroundColor Cyan -NoNewline
+  Write-Host $Prompt -ForegroundColor Gray
+  [void](Read-Host)
+}
+
+function Write-ScanProgressBar {
+  param(
+    [ValidateRange(0,100)][int]$Percent = 0,
+    [string]$Label = 'scanning',
+    [int]$Width = 32,
+    [switch]$NewStage
+  )
+
+  $filled = [int][Math]::Floor(($Percent / 100.0) * $Width)
+  $empty = $Width - $filled
+
+  try {
+    if ($NewStage -or $null -eq $script:scanProgressRow) {
+      $script:scanProgressRow = [Console]::CursorTop
+    }
+
+    $savedLeft = [Console]::CursorLeft
+    $savedTop = [Console]::CursorTop
+    [Console]::SetCursorPosition(0, [int]$script:scanProgressRow)
+
+    Write-Host "`r  $($script:G.Spin) " -ForegroundColor Cyan -NoNewline
+    Write-Host $Label.ToLower().PadRight(10) -ForegroundColor DarkCyan -NoNewline
+    if ($filled -gt 0) { Write-Host ($script:G.Bar * $filled) -ForegroundColor Magenta -NoNewline }
+    if ($empty -gt 0) { Write-Host ($script:G.Dim * $empty) -ForegroundColor DarkGray -NoNewline }
+    Write-Host ("  {0,3}%" -f $Percent) -ForegroundColor Gray -NoNewline
+
+    [Console]::SetCursorPosition($savedLeft, $savedTop)
+    $script:AtLineStart = $true
+  } catch {
+    Write-Host "`r  $($script:G.Spin) " -ForegroundColor Cyan -NoNewline
+    Write-Host $Label.ToLower().PadRight(10) -ForegroundColor DarkCyan -NoNewline
+    if ($filled -gt 0) { Write-Host ($script:G.Bar * $filled) -ForegroundColor Magenta -NoNewline }
+    if ($empty -gt 0) { Write-Host ($script:G.Dim * $empty) -ForegroundColor DarkGray -NoNewline }
+    Write-Host ("  {0,3}%" -f $Percent) -ForegroundColor Gray -NoNewline
+  }
+}
+function Update-ScanProgress {
+  param([int]$Current,[int]$Total)
+  if($Total -le 0){ return }
+  $percent=[int][Math]::Min(99,[Math]::Floor(($Current * 100.0) / $Total))
+  Write-ScanProgressBar -Percent $percent
+}
+
+function Complete-ScanStage {
+  param([Parameter(Mandatory=$true)][int]$Number,[Parameter(Mandatory=$true)][int]$Total,[Parameter(Mandatory=$true)][string]$Stage)
+  Write-Host ''
+  Write-Host ("  {0} STEP {1}/{2} COMPLETE" -f $script:G.Ok,$Number,$Total) -ForegroundColor Green
+  Write-ScanProgressBar -Percent 100
+  if ($Number -lt $Total) {
+    Wait-ForUserEnter -Prompt 'press ENTER to start the next stage'
+  }
+}
+
+function Wait-ForScanStage {
+  param(
+    [Parameter(Mandatory=$true)][int]$Number,
+    [Parameter(Mandatory=$true)][int]$Total,
+    [Parameter(Mandatory=$true)][string]$Stage
+  )
+  if ($Number -eq 1) {
+    $script:scriptStart = Get-Date
+    $script:scanDeadline = $script:scriptStart.AddMinutes(30)
+    $script:scanStartedUtc = $script:scriptStart.ToUniversalTime()
+  }
+  Clear-ForensicScreen
+  Write-Host ''
+  Write-StepHeader -Step $Number -Total $Total -Title $Stage
+  Write-ScanProgressBar -Percent 0 -NewStage
+  Write-Host ''
+  # Keep the stage header visible while the real scan work runs.
+}
+
+Show-ForensicHeader -Subtitle 'ready | press ENTER to begin'
+Write-Host '  Detection modules and evidence collection are preserved.' -ForegroundColor Gray
 Write-Host ''
-Write-Host '============================================================' -ForegroundColor Cyan
-Write-Host '                 FORENSIC SCANNER 8.8' -ForegroundColor White
-Write-Host '============================================================' -ForegroundColor Cyan
-Write-Host ''
+Wait-ForUserEnter -Prompt 'press ENTER to begin the scan'
+Clear-ForensicScreen
 
 $ErrorActionPreference = 'SilentlyContinue'  # Keep console quiet; individual operations use explicit try/catch and scanStats counters.
 
 $ProgressPreference = 'SilentlyContinue'
 
-$scriptVersion = '8.8'
+$scriptVersion = '8.9'
 
 $minimumPowerShellVersion = [version]'5.1'
 
@@ -1770,11 +2076,11 @@ function Invoke-HistoricalForensics {
 
   Write-Host ''
 
-  Write-Host '============================================================' -ForegroundColor Cyan
+  Write-Host '============================================================' -ForegroundColor Magenta
 
-  Write-Host '             HISTORICAL / DELETED ARTIFACTS' -ForegroundColor Cyan
+  Write-Host '             HISTORICAL / DELETED ARTIFACTS' -ForegroundColor Magenta
 
-  Write-Host '============================================================' -ForegroundColor Cyan
+  Write-Host '============================================================' -ForegroundColor Magenta
 
   Get-AmcacheEvidence
 
@@ -2792,11 +3098,11 @@ function Start-ContinuousMonitoring {
 
   Write-Host ''
 
-  Write-Host '============================================================' -ForegroundColor Cyan
+  Write-Host '============================================================' -ForegroundColor Magenta
 
   Write-Host '                 CONTINUOUS MONITORING' -ForegroundColor Cyan
 
-  Write-Host '============================================================' -ForegroundColor Cyan
+  Write-Host '============================================================' -ForegroundColor Magenta
 
   Write-Host "Monitoring active. Process interval: ${IntervalSeconds}s. Module interval: ${monitorModuleIntervalSeconds}s. Press Ctrl+C to stop." -ForegroundColor Yellow
 
@@ -3058,6 +3364,8 @@ $fileRS=[runspacefactory]::CreateRunspace()
 
 $fileRS.Open()
 
+Wait-ForScanStage 1 16 'Background file inventory and Windows event-log analysis'
+
 $filePS=[powershell]::Create()
 
 $filePS.Runspace=$fileRS
@@ -3078,7 +3386,9 @@ $eventPS.Runspace=$eventRS
 
 $eventHandle=$eventPS.BeginInvoke()
 
-Write-Host '[1/13] Registry and persistence' -ForegroundColor Cyan
+Complete-ScanStage -Number 1 -Total 16 -Stage 'Background file inventory and Windows event-log analysis'
+
+Wait-ForScanStage 2 16 'Registry and persistence'
 
 $script:registryKeysProcessed=0
 $registryPaths=@('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run','HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce','HKLM:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce','HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall','HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist','HKCU:\Software\Google\Chrome\Extensions')
@@ -3141,7 +3451,9 @@ foreach($base in $registryPaths){
 
 Write-Host "      Matches: $($counts.Registry)"
 
-Write-Host '[2/13] Startup folders' -ForegroundColor Cyan
+Complete-ScanStage -Number 2 -Total 16 -Stage 'Registry and persistence'
+
+Wait-ForScanStage 3 16 'Startup folders'
 
 foreach($startup in @("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup","$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup")){
 
@@ -3189,7 +3501,9 @@ foreach($startup in @("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startu
 
 Write-Host "      Matches: $($counts.Startup)"
 
-Write-Host '[3/13] Running processes and process ancestry' -ForegroundColor Cyan
+Complete-ScanStage -Number 3 -Total 16 -Stage 'Startup folders'
+
+Wait-ForScanStage 4 16 'Running processes and process ancestry'
 
 $procs=@()
 
@@ -3197,10 +3511,12 @@ try{$procs=@(Get-CimInstance Win32_Process -ErrorAction Stop)}catch{$procs=@();$
 
 $procRows=Get-ProcessMap $procs
 $processesChecked = 0
+$stageTotal = [Math]::Max(1,$procs.Count)
 
 foreach($p in $procs){
 
   $processesChecked++
+  Update-ScanProgress -Current $processesChecked -Total $stageTotal
 
   try{
 
@@ -3274,13 +3590,19 @@ foreach($p in $procs){
 
 Write-Host "      Matches: $($counts.Processes)"
 
-Write-Host '[4/13] Roblox loaded module check' -ForegroundColor Cyan
+Complete-ScanStage -Number 4 -Total 16 -Stage 'Running processes and process ancestry'
+
+Wait-ForScanStage 5 16 'Roblox loaded module check'
 
 try{
 
   $robloxProcs=@(Get-Process -Name 'RobloxPlayerBeta','RobloxStudioBeta' -ErrorAction SilentlyContinue)
 
+  $stageIndex = 0
+  $stageTotal = [Math]::Max(1,$robloxProcs.Count)
   foreach($rp in $robloxProcs){
+      $stageIndex++
+      Update-ScanProgress -Current $stageIndex -Total $stageTotal
 
       try{$robloxDir=Split-Path $rp.Path -Parent}catch{$robloxDir=''}
 
@@ -3372,11 +3694,18 @@ try{
 
 Write-Host "      Matches: $($counts.RobloxModules)"
 
-Write-Host '[5/13] Scheduled Tasks' -ForegroundColor Cyan
+Complete-ScanStage -Number 5 -Total 16 -Stage 'Roblox loaded module check'
+
+Wait-ForScanStage 6 16 'Scheduled Tasks'
 
 try{
 
-  foreach($task in @(Get-ScheduledTask -ErrorAction SilentlyContinue)){
+  $stageItems = @(Get-ScheduledTask -ErrorAction SilentlyContinue)
+  $stageIndex = 0
+  $stageTotal = [Math]::Max(1,$stageItems.Count)
+  foreach($task in $stageItems){
+      $stageIndex++
+      Update-ScanProgress -Current $stageIndex -Total $stageTotal
 
       $actions=@($task.Actions|ForEach-Object{"$($_.Execute) $($_.Arguments) $($_.WorkingDirectory)"})
 
@@ -3426,11 +3755,18 @@ try{
 
 Write-Host "      Matches: $($counts.Tasks)"
 
-Write-Host '[6/13] Windows Services' -ForegroundColor Cyan
+Complete-ScanStage -Number 6 -Total 16 -Stage 'Scheduled Tasks'
+
+Wait-ForScanStage 7 16 'Windows Services'
 
 try{
 
-  foreach($svc in @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue)){
+  $stageItems = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue)
+  $stageIndex = 0
+  $stageTotal = [Math]::Max(1,$stageItems.Count)
+  foreach($svc in $stageItems){
+      $stageIndex++
+      Update-ScanProgress -Current $stageIndex -Total $stageTotal
 
       $text="$($svc.Name) $($svc.DisplayName) $($svc.PathName)"
 
@@ -3480,7 +3816,9 @@ try{
 
 Write-Host "      Matches: $($counts.Services)"
 
-Write-Host '[7/13] Windows Prefetch' -ForegroundColor Cyan
+Complete-ScanStage -Number 7 -Total 16 -Stage 'Windows Services'
+
+Wait-ForScanStage 8 16 'Windows Prefetch'
 
 $prefetch='C:\Windows\Prefetch'
 $prefetchItemsProcessed=0
@@ -3489,8 +3827,11 @@ try{
 
   if(Test-Path $prefetch){
 
-      foreach($f in Get-ChildItem $prefetch -Filter '*.pf' -File -ErrorAction SilentlyContinue|Where-Object{$_.LastWriteTime -gt (Get-Date).AddDays(-30)}){
+      $stageItems = @(Get-ChildItem $prefetch -Filter '*.pf' -File -ErrorAction SilentlyContinue|Where-Object{$_.LastWriteTime -gt (Get-Date).AddDays(-30)} | Select-Object -First $maxPrefetchItems)
+      $stageTotal = [Math]::Max(1,$stageItems.Count)
+      foreach($f in $stageItems){
           $prefetchItemsProcessed++
+          Update-ScanProgress -Current $prefetchItemsProcessed -Total $stageTotal
           if($prefetchItemsProcessed -gt $maxPrefetchItems){break}
 
           $matched=@(Get-MatchedKeywords $f.Name)
@@ -3517,11 +3858,18 @@ try{
 
 Write-Host "      Matches: $($counts.Prefetch)"
 
-Write-Host '[8/13] DNS cache' -ForegroundColor Cyan
+Complete-ScanStage -Number 8 -Total 16 -Stage 'Windows Prefetch'
+
+Wait-ForScanStage 9 16 'DNS cache'
 
 try{
 
-  foreach($entry in @(Get-DnsClientCache -ErrorAction SilentlyContinue)){
+  $stageItems = @(Get-DnsClientCache -ErrorAction SilentlyContinue)
+  $stageIndex = 0
+  $stageTotal = [Math]::Max(1,$stageItems.Count)
+  foreach($entry in $stageItems){
+      $stageIndex++
+      Update-ScanProgress -Current $stageIndex -Total $stageTotal
 
       $name=[string]$entry.Entry
 
@@ -3547,7 +3895,9 @@ try{
 
 Write-Host "      Matches: $($counts.DNS)"
 
-Write-Host '[9/13] PowerShell profiles and history' -ForegroundColor Cyan
+Complete-ScanStage -Number 9 -Total 16 -Stage 'DNS cache'
+
+Wait-ForScanStage 10 16 'PowerShell profiles and history'
 
 $profiles=@($PROFILE.CurrentUserCurrentHost,$PROFILE.CurrentUserAllHosts,$PROFILE.AllUsersCurrentHost,$PROFILE.AllUsersAllHosts)|Select-Object -Unique
 
@@ -3610,11 +3960,18 @@ foreach($hist in @("$env:APPDATA\Microsoft\Windows\PowerShell\PSReadLine\Console
 
 Write-Host "      Matches: $($counts.Profiles)"
 
-Write-Host '[10/13] Windows Defender history' -ForegroundColor Cyan
+Complete-ScanStage -Number 10 -Total 16 -Stage 'PowerShell profiles and history'
+
+Wait-ForScanStage 11 16 'Windows Defender history'
 
 try{
 
-  foreach($threat in @(Get-MpThreatDetection -ErrorAction SilentlyContinue)){
+  $stageItems = @(Get-MpThreatDetection -ErrorAction SilentlyContinue)
+  $stageIndex = 0
+  $stageTotal = [Math]::Max(1,$stageItems.Count)
+  foreach($threat in $stageItems){
+      $stageIndex++
+      Update-ScanProgress -Current $stageIndex -Total $stageTotal
 
       $name=[string]$threat.ThreatName
 
@@ -3634,7 +3991,9 @@ try{
 
 Write-Host "      Detections in history: $($counts.Defender)"
 
-Write-Host '[11/13] Windows event logs' -ForegroundColor Cyan
+Complete-ScanStage -Number 11 -Total 16 -Stage 'Windows Defender history'
+
+Wait-ForScanStage 12 16 'Windows event logs'
 
 $eventResultConsumed=$false
 $eventScanCompleted=$true
@@ -3653,8 +4012,11 @@ if($eventHandle.IsCompleted){
 
       if($eventResultObj -and $eventResultObj.PSObject.Properties['EventsChecked']){$script:scanStats.EventsChecked=[int]$eventResultObj.EventsChecked}
 
+      $stageIndex = 0
+      $stageTotal = [Math]::Max(1,@($eventHits).Count)
       foreach($eh in $eventHits){
-
+          $stageIndex++
+          Update-ScanProgress -Current $stageIndex -Total $stageTotal
           Add-Result 'Event Log' $eh.Name $eh.Path $eh.Details $eh.Severity $eh.Score $eh.Confidence $eh.Keyword $eh.Evidence
 
           $counts.EventLogs++
@@ -3682,7 +4044,9 @@ if($eventHandle.IsCompleted){
 
 Write-Host "      Matches: $($counts.EventLogs)"
 
-Write-Host '[12/13] Command execution artifacts' -ForegroundColor Cyan
+Complete-ScanStage -Number 12 -Total 16 -Stage 'Windows event logs'
+
+Wait-ForScanStage 13 16 'Command execution artifacts'
 
 try{
 
@@ -3691,8 +4055,12 @@ try{
   if(Test-Path $mru){
 
       $props=Get-ItemProperty $mru -ErrorAction SilentlyContinue
-
-      foreach($p in $props.PSObject.Properties){
+      $stageItems=@($props.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' })
+      $stageIndex=0
+      $stageTotal=[Math]::Max(1,$stageItems.Count)
+      foreach($p in $stageItems){
+          $stageIndex++
+          Update-ScanProgress -Current $stageIndex -Total $stageTotal
 
           if($p.Name -like 'PS*'){continue}
 
@@ -3732,7 +4100,9 @@ try{
 
 Write-Host "      Matches: $($counts.RunMRU)"
 
-Write-Host '[13/13] Files, hashes, PE metadata and one-pass baseline' -ForegroundColor Cyan
+Complete-ScanStage -Number 13 -Total 16 -Stage 'Command execution artifacts'
+
+Wait-ForScanStage 14 16 'Files, hashes, PE metadata and one-pass baseline'
 
 $fileScanResult=$null
 
@@ -3905,25 +4275,35 @@ try{$eventRS.Dispose()}catch{}
 
 Write-Host ''
 
-Write-Host '============================================================' -ForegroundColor Cyan
+Write-Host '============================================================' -ForegroundColor Magenta
 
-Write-Host '                     CORRELATION' -ForegroundColor Cyan
+Complete-ScanStage -Number 14 -Total 16 -Stage 'Files, hashes, PE metadata and one-pass baseline'
 
-Write-Host '============================================================' -ForegroundColor Cyan
+Wait-ForScanStage 15 16 'Cross-source correlation and file-integrity baseline'
+
+Write-Host '                     CORRELATION' -ForegroundColor Magenta
+
+Write-Host '============================================================' -ForegroundColor Magenta
 
 $processEvidence=@($results|Where-Object Type -eq 'Running Process')
 $fileEvidence=@($results|Where-Object Type -eq 'File')
+$stageIndex=0
+$stageTotal=[Math]::Max(1,($processEvidence.Count+$fileEvidence.Count))
 
 # Correlate exact executable paths in linear time. Do not search the whole
 # command line, where an unrelated argument could mention another file path.
 $processExecutablePaths=[System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach($pr in $processEvidence){
+  $stageIndex++
+  Update-ScanProgress -Current $stageIndex -Total $stageTotal
   $pathMatch=[regex]::Match([string]$pr.Details,'(?im)^Path:\s*(.+?)\s+\|\s+Parent:')
   if(-not $pathMatch.Success){continue}
   try{$processPath=[System.IO.Path]::GetFullPath($pathMatch.Groups[1].Value).TrimEnd([char]92)}catch{$processPath=$pathMatch.Groups[1].Value.TrimEnd([char]92)}
   if($processPath){[void]$processExecutablePaths.Add($processPath)}
 }
 foreach($fr in $fileEvidence){
+  $stageIndex++
+  Update-ScanProgress -Current $stageIndex -Total $stageTotal
   if(-not $fr.Path -or $fr.Path.Length -lt 6){continue}
   try{$filePath=[System.IO.Path]::GetFullPath([string]$fr.Path).TrimEnd([char]92)}catch{$filePath=[string]$fr.Path.TrimEnd([char]92)}
   if($processExecutablePaths.Contains($filePath)){
@@ -3964,11 +4344,11 @@ foreach($g in $filePathGroups){
 
 Write-Host ''
 
-Write-Host '============================================================' -ForegroundColor Cyan
+Write-Host '============================================================' -ForegroundColor Magenta
 
-Write-Host '                 FILE INTEGRITY / BASELINE' -ForegroundColor Cyan
+Write-Host '                 FILE INTEGRITY / BASELINE' -ForegroundColor Magenta
 
-Write-Host '============================================================' -ForegroundColor Cyan
+Write-Host '============================================================' -ForegroundColor Magenta
 
 $currentBaseline=@{}
 
@@ -4038,7 +4418,11 @@ if($currentBaseline.Count -gt 0 -and $fileScanCompleted -and -not $baselineLoadF
 
 }
 
+Complete-ScanStage -Number 15 -Total 16 -Stage 'Cross-source correlation and file-integrity baseline'
+
+Wait-ForScanStage 16 16 'Historical, deleted-artifact and cache analysis'
 Invoke-HistoricalForensics
+Complete-ScanStage -Number 16 -Total 16 -Stage 'Historical, deleted-artifact and cache analysis'
 
 $script:scanComplete = [bool]($fileScanCompleted -and $eventScanCompleted -and $scanStats.ScanTimedOut -eq 0 -and $scanStats.EnumerationErrors -eq 0 -and $scanStats.FileErrors -eq 0 -and $scanStats.WatcherErrors -eq 0 -and $scanStats.ProcessErrors -eq 0)
 
@@ -4051,9 +4435,9 @@ function Write-ForensicReports {
 
   $stamp=(Get-Date).ToString('yyyy-MM-dd_HH-mm-ss-fff') + '_' + [guid]::NewGuid().ToString('N').Substring(0,8)
 
-  $txtPath=Join-Path $reportDirectory "ForensicScanner8.8_Report_$stamp.txt"
+  $txtPath=Join-Path $reportDirectory "ForensicScanner8.9_Report_$stamp.txt"
 
-  $jsonPath=Join-Path $reportDirectory "ForensicScanner8.8_Report_$stamp.json"
+  $jsonPath=Join-Path $reportDirectory "ForensicScanner8.9_Report_$stamp.json"
 
   $duration=[Math]::Round(((Get-Date)-$scriptStart).TotalSeconds,1)
 
@@ -4076,7 +4460,7 @@ function Write-ForensicReports {
       if(-not $directoryReady){throw 'Report directory is unavailable.'}
       $lines=[System.Collections.Generic.List[string]]::new()
 
-      [void]$lines.Add('FORENSIC SCANNER 8.8 REPORT');[void]$lines.Add(('='*64));[void]$lines.Add("Status: $status");[void]$lines.Add("Scan complete: $script:scanComplete");[void]$lines.Add("Started UTC: $scanStartedUtc");[void]$lines.Add("Completed UTC: $((Get-Date).ToUniversalTime().ToString('o'))");[void]$lines.Add("Duration: ${duration}s");[void]$lines.Add('')
+      [void]$lines.Add('FORENSIC SCANNER 8.9 REPORT');[void]$lines.Add(('='*64));[void]$lines.Add("Status: $status");[void]$lines.Add("Scan complete: $script:scanComplete");[void]$lines.Add("Started UTC: $scanStartedUtc");[void]$lines.Add("Completed UTC: $((Get-Date).ToUniversalTime().ToString('o'))");[void]$lines.Add("Duration: ${duration}s");[void]$lines.Add('')
 
       [void]$lines.Add('EXECUTIVE SUMMARY');[void]$lines.Add(('='*64));[void]$lines.Add("Findings: $($Findings.Count)");[void]$lines.Add("High: $high | Medium: $medium | Low: $low | Info: $info")
       [void]$lines.Add("Actionable findings: $(@($Findings | Where-Object { $_.Severity -in @('HIGH','MEDIUM') -or ($_.Severity -eq 'LOW' -and $_.Confidence -in @('High','Very High')) }).Count)")
@@ -4119,7 +4503,7 @@ function Write-ForensicReports {
   try{
 
       if(-not $directoryReady){throw 'Report directory is unavailable.'}
-      $doc=[PSCustomObject]@{Version='8.8';Status=$status;ScanComplete=[bool]$script:scanComplete;SuppressedFindings=$script:suppressedFindings;StartedUtc=$scanStartedUtc.ToString('o');CompletedUtc=(Get-Date).ToUniversalTime().ToString('o');DurationSeconds=$duration;Summary=[PSCustomObject]@{Total=$Findings.Count;High=$high;Medium=$medium;Low=$low;Info=$info};ScanMetrics=[PSCustomObject]@{FilesVisited=$filesScanned;EligibleFilesAnalyzed=$filesAnalyzed;FileDetections=$counts.Files;ProcessesChecked=$processesChecked;ProcessFindings=$counts.Processes;EventsChecked=$scanStats.EventsChecked;HistoricalArtifacts=$counts.Historical};Counts=$counts;Errors=$scanStats;Findings=@($Findings|Sort-Object @{Expression='Score';Descending=$true})}
+      $doc=[PSCustomObject]@{Version='8.9';Status=$status;ScanComplete=[bool]$script:scanComplete;SuppressedFindings=$script:suppressedFindings;StartedUtc=$scanStartedUtc.ToString('o');CompletedUtc=(Get-Date).ToUniversalTime().ToString('o');DurationSeconds=$duration;Summary=[PSCustomObject]@{Total=$Findings.Count;High=$high;Medium=$medium;Low=$low;Info=$info};ScanMetrics=[PSCustomObject]@{FilesVisited=$filesScanned;EligibleFilesAnalyzed=$filesAnalyzed;FileDetections=$counts.Files;ProcessesChecked=$processesChecked;ProcessFindings=$counts.Processes;EventsChecked=$scanStats.EventsChecked;HistoricalArtifacts=$counts.Historical};Counts=$counts;Errors=$scanStats;Findings=@($Findings|Sort-Object @{Expression='Score';Descending=$true})}
 
       [System.IO.File]::WriteAllText($jsonPath,($doc|ConvertTo-Json -Depth 8),(New-Object System.Text.UTF8Encoding($false)))
       $jsonWritten=$true
